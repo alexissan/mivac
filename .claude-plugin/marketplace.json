@@ -1,0 +1,31 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "mivac",
+  "description": "Xiaomi robot vacuum control for Claude Code",
+  "owner": {
+    "name": "Alexis Santos",
+    "url": "https://github.com/alexissan"
+  },
+  "plugins": [
+    {
+      "name": "mivac",
+      "description": "Control Xiaomi robot vacuums from Claude — locally over your own network, no cloud round-trip and no password",
+      "version": "0.1.0",
+      "source": "./",
+      "category": "productivity",
+      "author": {
+        "name": "Alexis Santos",
+        "url": "https://github.com/alexissan"
+      },
+      "repository": "https://github.com/alexissan/mivac",
+      "license": "MIT",
+      "keywords": [
+        "xiaomi",
+        "vacuum",
+        "robot",
+        "smart-home",
+        "home-automation"
+      ]
+    }
+  ]
+}

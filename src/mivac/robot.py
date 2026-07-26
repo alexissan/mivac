@@ -1,0 +1,220 @@
+"""The robot itself: read state, run a verb, prove the verb actually landed."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from . import discovery, spec as spec_mod, verbs
+from .errors import Ignored, Refused, Unreachable, Unsupported
+from .spec import Spec
+from .store import Device, Store
+from .verbs import State, classify
+
+# Which states count as "the command landed", per verb.
+EXPECTED: dict[str, tuple[State, ...]] = {
+    "start": (State.RUNNING,),
+    "pause": (State.PAUSED,),
+    "resume": (State.RUNNING,),
+    "stop": (State.IDLE, State.PAUSED, State.DOCKED),
+    "dock": (State.RETURNING, State.DOCKED),
+    "find": (),  # beeps; no state change to wait for
+}
+
+# Verbs that are already satisfied when the robot is in one of these states.
+NOOP_WHEN: dict[str, tuple[State, ...]] = {
+    "start": (State.RUNNING,),
+    "dock": (State.DOCKED,),
+    "pause": (State.PAUSED,),
+}
+
+# Verbs that only make sense from certain states.
+REQUIRES: dict[str, tuple[State, ...]] = {
+    "pause": (State.RUNNING,),
+    "resume": (State.PAUSED,),
+}
+
+# Only verbs that *begin* work are blocked by a fault. Sending a faulted robot
+# home, stopping it, or making it beep are recovery actions — refusing those is
+# exactly backwards, since a fault is when you most need them.
+FAULT_BLOCKS = ("start", "resume")
+
+
+class Transport(Protocol):
+    def get(self, items: list[tuple[int, int]]) -> dict[tuple[int, int], Any]: ...
+    def set(self, siid: int, piid: int, value: Any) -> Any: ...
+    def call(self, siid: int, aiid: int) -> Any: ...
+
+
+class MiioTransport:
+    """Local miIO over UDP, via python-miio's crypto."""
+
+    def __init__(self, ip: str, token: str, did: str) -> None:
+        from miio import MiotDevice
+
+        self.did = did
+        self._dev = MiotDevice(ip, token)
+
+    def get(self, items: list[tuple[int, int]]) -> dict[tuple[int, int], Any]:
+        params = [{"did": self.did, "siid": s, "piid": p} for s, p in items]
+        out: dict[tuple[int, int], Any] = {}
+        for entry in self._dev.send("get_properties", params) or []:
+            if entry.get("code") == 0:
+                out[(entry["siid"], entry["piid"])] = entry.get("value")
+        return out
+
+    def set(self, siid: int, piid: int, value: Any) -> Any:
+        return self._dev.set_property_by(siid, piid, value)
+
+    def call(self, siid: int, aiid: int) -> Any:
+        return self._dev.call_action_by(siid, aiid)
+
+
+@dataclass
+class Status:
+    state: State
+    readings: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def fault(self) -> int:
+        return int(self.raw.get("fault") or 0)
+
+    @property
+    def battery(self) -> int | None:
+        value = self.raw.get("battery")
+        return int(value) if value is not None else None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"state": self.state.value, **self.readings}
+
+
+class Robot:
+    def __init__(self, device: Device, spec: Spec, transport: Transport) -> None:
+        self.device = device
+        self.spec = spec
+        self.t = transport
+
+    @classmethod
+    def connect(cls, device: Device, store: Store, refresh_spec: bool = False) -> Robot:
+        """Build a Robot, rediscovering the address if the lease moved."""
+        token = store.token(device.did)
+        model_spec = spec_mod.load(device.model, refresh=refresh_spec)
+
+        ip = device.ip
+        if not ip or discovery.ping(ip) is None:
+            found = discovery.locate(device.did)
+            if not found:
+                raise Unreachable(
+                    f"{device.label} did not answer on the network. "
+                    "Is it powered on and on this Wi-Fi? Try: mivac discover"
+                )
+            if found != ip:
+                store.remember_ip(device.did, found)
+            ip = found
+
+        return cls(device, model_spec, MiioTransport(ip, token, device.did))
+
+    # -- reading ---------------------------------------------------------
+
+    def read(self) -> Status:
+        wanted = {
+            name: prop
+            for name in verbs.READINGS
+            if (prop := verbs.resolve_reading(self.spec, name))
+        }
+        addrs = [(p.siid, p.piid) for p in wanted.values()]
+
+        try:
+            values = self.t.get(addrs)
+        except Exception as e:  # noqa: BLE001 - transport failures are all fatal here
+            raise Unreachable(f"Could not read from {self.device.label}: {e}") from e
+
+        raw: dict[str, Any] = {}
+        readings: dict[str, Any] = {}
+        for name, prop in wanted.items():
+            value = values.get((prop.siid, prop.piid))
+            raw[name] = value
+            readings[name] = prop.label(value)
+
+        status_prop = wanted.get("status")
+        description = status_prop.label(raw.get("status")) if status_prop else None
+        return Status(classify(description), readings, raw)
+
+    # -- acting ----------------------------------------------------------
+
+    def supports(self, verb: str) -> bool:
+        return verbs.resolve_action(self.spec, verb) is not None
+
+    def do(self, verb: str, wait: float = 30.0, force: bool = False) -> Status:
+        action = verbs.resolve_action(self.spec, verb)
+        if action is None:
+            raise Unsupported(
+                f"{self.device.label} has no '{verb}' action in its MIoT spec. "
+                f"Supported here: {', '.join(v for v in verbs.ACTIONS if self.supports(v))}"
+            )
+
+        before = self.read()
+
+        if before.fault and verb in FAULT_BLOCKS and not force:
+            # Faults can be transient — a robot relocating itself on the map
+            # will flash one and clear it a second later. Confirm before
+            # refusing, or scheduled runs fail at random.
+            time.sleep(2)
+            before = self.read()
+            if before.fault:
+                raise Refused(
+                    f"Robot reports fault {before.fault}; refusing to {verb}. "
+                    "Clear it in the Xiaomi Home app, or pass --force. "
+                    "Recovery commands (stop, dock, find) still work."
+                )
+
+        if before.state in NOOP_WHEN.get(verb, ()):
+            return before
+        required = REQUIRES.get(verb)
+        if required and before.state not in required and not force:
+            want = " or ".join(s.value for s in required)
+            raise Refused(f"Cannot {verb} while {before.state.value}; needs to be {want}.")
+
+        self.t.call(action.siid, action.aiid)
+
+        expected = EXPECTED.get(verb, ())
+        if not expected:
+            return self.read()
+        return self._await(expected, before.state, verb, wait)
+
+    def _await(
+        self, expected: tuple[State, ...], was: State, verb: str, wait: float
+    ) -> Status:
+        """Poll until the robot really moves.
+
+        Xiaomi returns code 0 for actions the robot silently drops, so the
+        acknowledgement means nothing. The transition is the only proof.
+        """
+        deadline = time.time() + wait
+        latest: Status | None = None
+        while time.time() < deadline:
+            time.sleep(2)
+            latest = self.read()
+            if latest.state in expected:
+                return latest
+        want = " or ".join(s.value for s in expected)
+        still = latest.state.value if latest else was.value
+        raise Ignored(
+            f"Sent {verb}, but the robot is still {still} after {wait:.0f}s "
+            f"(wanted {want}). The command was accepted and ignored."
+        )
+
+    # -- settings --------------------------------------------------------
+
+    def set(self, reading: str, value: int) -> Any:
+        prop = verbs.resolve_reading(self.spec, reading)
+        if prop is None:
+            raise Unsupported(f"{self.device.label} has no '{reading}' property.")
+        if not prop.writable:
+            raise Unsupported(f"'{reading}' is read-only on {self.device.label}.")
+        return self.t.set(prop.siid, prop.piid, value)
+
+    def options(self, reading: str) -> dict[int, str]:
+        prop = verbs.resolve_reading(self.spec, reading)
+        return dict(prop.values) if prop and prop.values else {}

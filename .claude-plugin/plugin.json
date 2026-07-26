@@ -1,0 +1,21 @@
+{
+  "name": "mivac",
+  "description": "Control Xiaomi robot vacuums from Claude — locally over your own network, no cloud round-trip and no password",
+  "version": "0.1.0",
+  "author": {
+    "name": "Alexis Santos",
+    "url": "https://github.com/alexissan"
+  },
+  "homepage": "https://github.com/alexissan/mivac",
+  "repository": "https://github.com/alexissan/mivac",
+  "license": "MIT",
+  "keywords": [
+    "xiaomi",
+    "vacuum",
+    "robot",
+    "miio",
+    "miot",
+    "home-automation",
+    "smart-home"
+  ]
+}
