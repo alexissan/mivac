@@ -43,6 +43,44 @@ READINGS: dict[str, tuple[str, ...]] = {
 
 WRITABLE = ("suction", "water")
 
+# Models name their levels differently and unguessably — a b108gl calls them
+# Silent / Basic / Strong / Full Speed, others use Quiet / Standard / Turbo.
+# So accept ordinary words and map them onto whatever this robot actually has.
+# 0 means off; -1 means "whatever the highest level is".
+LEVEL_ALIASES: dict[str, int] = {
+    "off": 0, "none": 0, "zero": 0, "dry": 0,
+    "quiet": 1, "silent": 1, "low": 1, "min": 1, "minimum": 1, "eco": 1,
+    "standard": 2, "basic": 2, "normal": 2, "medium": 2, "mid": 2, "default": 2,
+    "strong": 3, "high": 3, "turbo": 3, "powerful": 3,
+    "max": -1, "maximum": -1, "full": -1, "highest": -1, "boost": -1,
+}
+
+
+def resolve_level(options: dict[int, str], text: str) -> int | None:
+    """Turn 'strong' (or 'Full Speed', or '3') into a value this model accepts."""
+    if not options:
+        return None
+    wanted = text.strip().lower()
+
+    # The model's own wording always wins.
+    for value, description in options.items():
+        if str(description).lower() == wanted:
+            return value
+
+    rank = LEVEL_ALIASES.get(wanted)
+    if rank is None:
+        return None
+
+    if rank == 0:
+        return 0 if 0 in options else min(options)
+
+    ladder = sorted(v for v in options if v != 0)
+    if not ladder:
+        return min(options)
+    if rank == -1:
+        return ladder[-1]
+    return ladder[min(rank, len(ladder)) - 1]
+
 
 class State(str, Enum):
     """Model-independent classification of whatever the robot reports."""

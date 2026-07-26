@@ -67,10 +67,69 @@ class Cloud:
         self._ssecurity: str | None = None
         self._service_token: str | None = None
 
+        self._pass_token: str | None = None
+
         self.qr_png: bytes | None = None
         self.login_url: str | None = None
         self._lp_url: str | None = None
         self.timeout: int = 300
+
+    # -- persistence -----------------------------------------------------
+
+    def dump(self) -> dict:
+        return {
+            "user_id": self.user_id,
+            "ssecurity": self._ssecurity,
+            "service_token": self._service_token,
+            "pass_token": self._pass_token,
+            "agent": self._agent,
+            "device_id": self._device_id,
+        }
+
+    @classmethod
+    def restore(cls, saved: dict) -> Cloud:
+        c = cls()
+        c.user_id = saved.get("user_id")
+        c._ssecurity = saved.get("ssecurity")
+        c._service_token = saved.get("service_token")
+        c._pass_token = saved.get("pass_token")
+        c._agent = saved.get("agent") or c._agent
+        c._device_id = saved.get("device_id") or c._device_id
+        return c
+
+    def refresh(self) -> bool:
+        """Re-authenticate silently using the long-lived passToken.
+
+        serviceToken expires; passToken does not (until the password changes
+        or the session is revoked). This is what keeps you from re-scanning a
+        QR code every time.
+        """
+        if not (self._pass_token and self.user_id):
+            return False
+        try:
+            r = self._s.get(
+                "https://account.xiaomi.com/pass/serviceLogin",
+                params={"sid": "xiaomiio", "_json": "true"},
+                cookies={"userId": str(self.user_id), "passToken": self._pass_token},
+                headers={"User-Agent": self._agent},
+                timeout=20,
+            )
+            data = _to_json(r.text)
+            if not data.get("location") or not data.get("ssecurity"):
+                return False
+            self._ssecurity = data["ssecurity"]
+            located = self._s.get(
+                data["location"],
+                headers={"content-type": "application/x-www-form-urlencoded"},
+                timeout=20,
+            )
+            token = located.cookies.get("serviceToken")
+            if not token:
+                return False
+            self._service_token = token
+            return True
+        except (requests.RequestException, json.JSONDecodeError, KeyError):
+            return False
 
     # -- QR login --------------------------------------------------------
 
@@ -119,6 +178,7 @@ class Cloud:
         data = _to_json(response.text)
         self.user_id = data["userId"]
         self._ssecurity = data["ssecurity"]
+        self._pass_token = data.get("passToken")
 
         location = self._s.get(
             data["location"],
@@ -146,11 +206,22 @@ class Cloud:
         ).decode()
 
     @staticmethod
-    def _rc4(key: str, payload: bytes | str) -> bytes:
+    def _rc4(key: str, raw: bytes) -> bytes:
+        """RC4 with Xiaomi's 1024-byte keystream discard. Symmetric."""
         cipher = ARC4.new(base64.b64decode(key))
-        cipher.encrypt(bytes(1024))  # Xiaomi discards the first 1024 keystream bytes
-        raw = payload.encode() if isinstance(payload, str) else payload
+        cipher.encrypt(bytes(1024))
         return cipher.encrypt(raw)
+
+    @classmethod
+    def _seal(cls, key: str, text: str) -> str:
+        """Plaintext -> base64(rc4)."""
+        return base64.b64encode(cls._rc4(key, text.encode())).decode()
+
+    @classmethod
+    def _unseal(cls, key: str, text: str) -> bytes:
+        """base64(rc4) -> plaintext. The base64 decode is not optional; without
+        it RC4 chews on ASCII and yields garbage."""
+        return cls._rc4(key, base64.b64decode(text))
 
     @classmethod
     def _signature(cls, url: str, signed_nonce: str, params: dict) -> str:
@@ -172,7 +243,7 @@ class Cloud:
         fields: dict = {"data": data}
         fields["rc4_hash__"] = self._signature(url, signed, fields)
         for k, v in list(fields.items()):
-            fields[k] = base64.b64encode(self._rc4(signed, v)).decode()
+            fields[k] = self._seal(signed, v)
         fields.update(
             {
                 "signature": self._signature(url, signed, fields),
@@ -202,11 +273,62 @@ class Cloud:
         )
         if r.status_code != 200:
             return None
-        decrypted = self._rc4(self._signed_nonce(self._ssecurity, nonce), r.text)
         try:
-            return json.loads(decrypted)
-        except json.JSONDecodeError:
+            return json.loads(self._unseal(signed, r.text))
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             return None
+
+    # -- MIoT over the cloud ---------------------------------------------
+    #
+    # Same siid/piid/aiid addressing as the local protocol, so everything
+    # resolved from the spec works identically here.
+
+    def _miot(self, server: str, path: str, params: list[dict] | dict):
+        # Shape matters and is not uniform: prop/get and prop/set take a LIST
+        # of targets, but action takes a SINGLE OBJECT. Sending a list to
+        # /miotspec/action fails with "data type not valid".
+        body = json.dumps({"params": params})
+        result = self._post(server, path, body)
+
+        if result is None or result.get("code") not in (0, None):
+            # Most often an expired serviceToken. Refresh once, then retry.
+            if self.refresh():
+                result = self._post(server, path, body)
+        if result is None:
+            raise MivacError("Xiaomi cloud did not answer. Try `mivac login` again.")
+        if result.get("code") not in (0, None):
+            raise MivacError(
+                f"Xiaomi cloud rejected the request: {result.get('message') or result}"
+            )
+        return result.get("result") or []
+
+    def props(
+        self, server: str, did: str, items: list[tuple[int, int]]
+    ) -> dict[tuple[int, int], object]:
+        params = [{"did": did, "siid": s, "piid": p} for s, p in items]
+        out: dict[tuple[int, int], object] = {}
+        for entry in self._miot(server, "/miotspec/prop/get", params):
+            if entry.get("code") == 0:
+                out[(entry["siid"], entry["piid"])] = entry.get("value")
+        return out
+
+    def set_prop(self, server: str, did: str, siid: int, piid: int, value):
+        return self._miot(
+            server,
+            "/miotspec/prop/set",
+            [{"did": did, "siid": siid, "piid": piid, "value": value}],
+        )
+
+    def action(self, server: str, did: str, siid: int, aiid: int) -> object:
+        return self._miot(
+            server, "/miotspec/action", {"did": did, "siid": siid, "aiid": aiid, "in": []}
+        )
+
+    def alive(self) -> bool:
+        """Cheap check that the stored session still works."""
+        if self._service_token and self.user_id:
+            return True
+        return self.refresh()
 
     # -- devices ---------------------------------------------------------
 

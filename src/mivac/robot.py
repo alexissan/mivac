@@ -46,6 +46,28 @@ class Transport(Protocol):
     def call(self, siid: int, aiid: int) -> Any: ...
 
 
+class CloudTransport:
+    """Same MIoT addressing, routed through Xiaomi's servers.
+
+    Slower and internet-dependent, but reachable from any network — which is
+    the whole point when you are not at home.
+    """
+
+    def __init__(self, cloud, server: str, did: str) -> None:
+        self._cloud = cloud
+        self._server = server
+        self.did = did
+
+    def get(self, items: list[tuple[int, int]]) -> dict[tuple[int, int], Any]:
+        return self._cloud.props(self._server, self.did, items)
+
+    def set(self, siid: int, piid: int, value: Any) -> Any:
+        return self._cloud.set_prop(self._server, self.did, siid, piid, value)
+
+    def call(self, siid: int, aiid: int) -> Any:
+        return self._cloud.action(self._server, self.did, siid, aiid)
+
+
 class MiioTransport:
     """Local miIO over UDP, via python-miio's crypto."""
 
@@ -90,30 +112,82 @@ class Status:
 
 
 class Robot:
-    def __init__(self, device: Device, spec: Spec, transport: Transport) -> None:
+    def __init__(
+        self, device: Device, spec: Spec, transport: Transport, via: str = "local"
+    ) -> None:
         self.device = device
         self.spec = spec
         self.t = transport
+        self.via = via
 
     @classmethod
-    def connect(cls, device: Device, store: Store, refresh_spec: bool = False) -> Robot:
-        """Build a Robot, rediscovering the address if the lease moved."""
-        token = store.token(device.did)
+    def connect(
+        cls,
+        device: Device,
+        store: Store,
+        prefer: str = "auto",
+        refresh_spec: bool = False,
+    ) -> Robot:
+        """Local first, cloud as fallback.
+
+        Local is ~30ms and works without internet, so it always wins when the
+        robot is on this network. When it isn't — you are out of the house, or
+        on another Wi-Fi — the cloud reaches it anyway.
+        """
         model_spec = spec_mod.load(device.model, refresh=refresh_spec)
 
+        local_problem: Exception | None = None
+        if prefer in ("auto", "local"):
+            try:
+                return cls(device, model_spec, cls._local(device, store), "local")
+            except (Unreachable, NotAuthenticated) as e:
+                local_problem = e
+                if prefer == "local":
+                    raise
+
+        try:
+            return cls(device, model_spec, cls._cloud(device, store), "cloud")
+        except NotAuthenticated:
+            if local_problem and prefer == "auto":
+                raise Unreachable(
+                    f"{device.label} is not on this network, and there is no usable "
+                    "cloud session to fall back on. Run `mivac login` to enable "
+                    "remote control."
+                ) from local_problem
+            raise
+
+    @staticmethod
+    def _local(device: Device, store: Store) -> Transport:
+        token = store.token(device.did)
         ip = device.ip
         if not ip or discovery.ping(ip) is None:
             found = discovery.locate(device.did)
             if not found:
                 raise Unreachable(
-                    f"{device.label} did not answer on the network. "
+                    f"{device.label} did not answer on this network. "
                     "Is it powered on and on this Wi-Fi? Try: mivac discover"
                 )
             if found != ip:
                 store.remember_ip(device.did, found)
             ip = found
+        return MiioTransport(ip, token, device.did)
 
-        return cls(device, model_spec, MiioTransport(ip, token, device.did))
+    @staticmethod
+    def _cloud(device: Device, store: Store) -> Transport:
+        from .cloud import Cloud
+
+        saved = store.cloud()
+        if not saved:
+            raise NotAuthenticated(
+                "No cloud session stored. Run `mivac login` to enable remote control."
+            )
+        cloud = Cloud.restore(saved)
+        if not cloud.alive():
+            raise NotAuthenticated(
+                "Cloud session expired and could not be renewed. Run: mivac login"
+            )
+        store.put_cloud(cloud.dump())  # keep the refreshed serviceToken
+        return CloudTransport(cloud, device.server, device.did)
 
     # -- reading ---------------------------------------------------------
 

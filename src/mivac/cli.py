@@ -18,6 +18,28 @@ from .store import Device, Store, cache_dir
 VERBS = ("start", "stop", "pause", "resume", "dock", "find")
 
 
+def json_flag(f):
+    """Accept --json after the subcommand too.
+
+    `mivac status --json` is what everyone types; making it only work as
+    `mivac --json status` is a trap.
+    """
+
+    def remember(ctx: click.Context, _param, value):
+        if value:
+            ctx.ensure_object(dict)
+            ctx.obj["json"] = True
+        return value
+
+    return click.option(
+        "--json",
+        is_flag=True,
+        expose_value=False,
+        callback=remember,
+        help="Machine-readable output.",
+    )(f)
+
+
 def _emit(payload: dict, as_json: bool, human: str | None = None) -> None:
     if as_json:
         click.echo(jsonlib.dumps(payload, indent=2, default=str))
@@ -59,28 +81,41 @@ def _status_lines(status) -> str:
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 @click.option("--device", "did", default=None, help="Target a specific did.")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+@click.option("--local", "force_local", is_flag=True, help="LAN only; fail if not home.")
+@click.option("--cloud", "force_cloud", is_flag=True, help="Force the Xiaomi cloud.")
 @click.version_option(package_name="mivac")
 @click.pass_context
-def main(ctx: click.Context, did: str | None, as_json: bool) -> None:
-    """Control Xiaomi robot vacuums locally, over your own network.
+def main(
+    ctx: click.Context,
+    did: str | None,
+    as_json: bool,
+    force_local: bool,
+    force_cloud: bool,
+) -> None:
+    """Control Xiaomi robot vacuums — locally when you're home, via the cloud
+    when you're not.
 
-    Run `mivac login` once, then everything else talks straight to the robot.
+    Run `mivac login` once, then everything else just works.
     """
+    if force_local and force_cloud:
+        raise click.UsageError("--local and --cloud are mutually exclusive.")
     ctx.ensure_object(dict)
     ctx.obj["did"] = did
     ctx.obj["json"] = as_json
+    ctx.obj["prefer"] = "local" if force_local else "cloud" if force_cloud else "auto"
     ctx.obj["store"] = Store()
 
 
 def _robot(ctx: click.Context) -> Robot:
     store: Store = ctx.obj["store"]
-    return Robot.connect(store.get(ctx.obj["did"]), store)
+    return Robot.connect(store.get(ctx.obj["did"]), store, prefer=ctx.obj["prefer"])
 
 
 # -- setup ---------------------------------------------------------------
 
 
 @main.command()
+@json_flag
 @click.pass_context
 def login(ctx: click.Context) -> None:
     """Link your Xiaomi account by scanning a QR code. No password needed."""
@@ -113,6 +148,8 @@ def login(ctx: click.Context) -> None:
     store.save(devices)
     for d in found:
         store.put_token(d.did, d.token)
+    # Keeps remote control working without re-scanning a QR code.
+    store.put_cloud(cloud.dump())
 
     payload = {
         "devices": [
@@ -129,6 +166,7 @@ def login(ctx: click.Context) -> None:
 
 
 @main.command()
+@json_flag
 @click.pass_context
 def devices(ctx: click.Context) -> None:
     """List linked robots."""
@@ -141,6 +179,7 @@ def devices(ctx: click.Context) -> None:
 
 @main.command()
 @click.option("--subnet", default=None, help="e.g. 192.168.1.0/24")
+@json_flag
 @click.pass_context
 def discover(ctx: click.Context, subnet: str | None) -> None:
     """Scan the network for miIO devices."""
@@ -154,19 +193,21 @@ def discover(ctx: click.Context, subnet: str | None) -> None:
 
 
 @main.command()
+@json_flag
 @click.pass_context
 def status(ctx: click.Context) -> None:
     """Show what the robot is doing right now."""
     robot = _robot(ctx)
     current = robot.read()
     _emit(
-        {"device": robot.device.__dict__, **current.as_dict()},
+        {"device": robot.device.__dict__, "via": robot.via, **current.as_dict()},
         ctx.obj["json"],
-        f"{robot.device.label}\n{_status_lines(current)}",
+        f"{robot.device.label}  [via {robot.via}]\n{_status_lines(current)}",
     )
 
 
 @main.command()
+@json_flag
 @click.pass_context
 def capabilities(ctx: click.Context) -> None:
     """Show which verbs and readings this model actually supports."""
@@ -182,6 +223,7 @@ def capabilities(ctx: click.Context) -> None:
 
 
 @main.command()
+@json_flag
 @click.pass_context
 def doctor(ctx: click.Context) -> None:
     """Diagnose an unattended setup end to end."""
@@ -211,14 +253,17 @@ def doctor(ctx: click.Context) -> None:
             checks.append(("network", True, f"moved to {found}"))
             ip = found
         else:
-            checks.append(("network", False, "no answer on UDP/54321"))
+            checks.append(("network", bool(store.cloud()),
+                           "not on this LAN — cloud fallback available"
+                           if store.cloud() else
+                           "not on this LAN and no cloud session; run mivac login"))
     else:
         checks.append(("network", True, f"{ip} answered"))
 
     try:
-        robot = Robot.connect(device, store)
+        robot = Robot.connect(device, store, prefer=ctx.obj["prefer"])
         current = robot.read()
-        checks.append(("handshake", True, "token accepted, state readable"))
+        checks.append(("handshake", True, f"via {robot.via}: state readable"))
         checks.append(("fault", not current.fault,
                        "none" if not current.fault else f"fault {current.fault}"))
         battery = current.battery
@@ -254,12 +299,14 @@ def _report(checks: list[tuple[str, bool, str]], as_json: bool) -> None:
 def _make_verb(verb: str):
     @click.option("--wait", default=30.0, help="Seconds to wait for the state change.")
     @click.option("--force", is_flag=True, help="Skip preflight guards.")
+    @json_flag
     @click.pass_context
     def command(ctx: click.Context, wait: float, force: bool) -> None:
         robot = _robot(ctx)
         after = robot.do(verb, wait=wait, force=force)
         _emit(
-            {"verb": verb, "device": robot.device.__dict__, **after.as_dict()},
+            {"verb": verb, "device": robot.device.__dict__, "via": robot.via,
+             **after.as_dict()},
             ctx.obj["json"],
             f"{verb} -> {after.readings.get('status')} [{after.state.value}]",
         )
@@ -283,6 +330,7 @@ for _verb in VERBS:
 @main.command(name="set")
 @click.argument("reading", type=click.Choice(verbs.WRITABLE))
 @click.argument("value")
+@json_flag
 @click.pass_context
 def set_cmd(ctx: click.Context, reading: str, value: str) -> None:
     """Set suction or water level (a number, or a name like 'strong')."""
@@ -292,11 +340,16 @@ def set_cmd(ctx: click.Context, reading: str, value: str) -> None:
     if value.isdigit():
         resolved = int(value)
     else:
-        matches = [k for k, v in options.items() if v.lower() == value.lower()]
-        if not matches:
-            choices = ", ".join(f"{k}={v}" for k, v in options.items())
-            raise MivacError(f"Unknown {reading} {value!r}. Options: {choices}")
-        resolved = matches[0]
+        found = verbs.resolve_level(options, value)
+        if found is None:
+            choices = ", ".join(f"{k}={v}" for k, v in sorted(options.items()))
+            words = ", ".join(sorted(set(verbs.LEVEL_ALIASES)))
+            raise MivacError(
+                f"Unknown {reading} {value!r}.\n"
+                f"  This model: {choices}\n"
+                f"  Or any of:  {words}"
+            )
+        resolved = found
 
     robot.set(reading, resolved)
     _emit({reading: resolved, "label": options.get(resolved)}, ctx.obj["json"],

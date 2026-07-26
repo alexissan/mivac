@@ -24,13 +24,26 @@ mivac resume
 mivac stop
 mivac dock                   # send home
 mivac find                   # beep, to locate it
-mivac set suction strong     # quiet | standard | strong | max, or a number
-mivac set water 2            # 0-3
+mivac set suction strong     # quiet | standard | strong | max
+mivac set water off          # off | low | medium | max
 mivac capabilities           # what THIS model supports
 ```
 
 Add `--json` to anything you need to parse. Add `--device <did>` when more than
 one robot is linked.
+
+Level words are translated to whatever the model calls them, so use the plain
+words above rather than a robot's own labels or raw numbers.
+
+## Local and cloud
+
+`mivac` uses the LAN when the user is home and falls back to the Xiaomi cloud
+when they aren't, automatically. `status --json` reports which in the `via`
+field. Local is faster and free to poll; cloud is rate-limited, so prefer slow
+polling intervals when `via` is `cloud`.
+
+Don't mention the transport unless it's relevant to a problem. `--local` and
+`--cloud` force one, which is mostly useful for diagnosing.
 
 ## Read the exit code, not the text
 

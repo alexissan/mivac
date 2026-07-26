@@ -25,19 +25,25 @@ def _local_ipv4() -> str | None:
         s.close()
 
 
-def ping(ip: str, timeout: float = 1.0) -> int | None:
-    """Return the device id at ``ip``, or None if nothing answers."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(timeout)
-    try:
-        s.sendto(HELLO, (ip, PORT))
-        data, _ = s.recvfrom(1024)
-    except OSError:
-        return None
-    finally:
-        s.close()
-    if len(data) >= 32 and data[:2] == b"\x21\x31":
-        return int.from_bytes(data[8:12], "big")
+def ping(ip: str, timeout: float = 0.6, attempts: int = 3) -> int | None:
+    """Return the device id at ``ip``, or None if nothing answers.
+
+    Retries, because this is UDP on a home network — very often with a mesh
+    or extender in the path. A single dropped packet must not be read as "the
+    robot has moved", or callers escalate to a full subnet scan for nothing.
+    """
+    for _ in range(attempts):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            s.sendto(HELLO, (ip, PORT))
+            data, _ = s.recvfrom(1024)
+        except OSError:
+            continue
+        finally:
+            s.close()
+        if len(data) >= 32 and data[:2] == b"\x21\x31":
+            return int.from_bytes(data[8:12], "big")
     return None
 
 

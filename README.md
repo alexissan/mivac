@@ -1,12 +1,13 @@
 # mivac
 
-Control Xiaomi robot vacuums from your terminal — and from Claude — **locally, over your own network**.
+Control Xiaomi robot vacuums from your terminal — and from Claude.
 
-No Home Assistant. No cloud round-trip on every command. No password, ever.
+**Local when you're home, cloud when you're not.** No Home Assistant. No
+password, ever.
 
 ```console
 $ mivac status
-Xiaomi Robot Vacuum S20+ (xiaomi.vacuum.b108gl)
+Xiaomi Robot Vacuum S20+ (xiaomi.vacuum.b108gl)  [via local]
   state      Charged  [docked]
   battery    100%  (Charging)
   suction    Standard
@@ -17,11 +18,22 @@ $ mivac start
 start -> Sweeping [running]
 ```
 
-## Why it's local
+## Two transports, picked automatically
 
-The Xiaomi cloud is touched exactly once, during `mivac login`, to fetch your
-robot's device token. After that every command is a ~30 ms UDP round trip to the
-robot on your own LAN. It keeps working when your internet doesn't.
+**Local** talks straight to the robot over UDP on your LAN — a ~30 ms wire
+round trip, about 0.45 s end to end including process start. It needs no
+internet, depends on nothing that can expire, and costs nothing to poll, so
+watching a clean minute-by-minute is free.
+
+**Cloud** goes through Xiaomi's servers using the same MIoT addressing, so every
+command works identically — about 0.85 s end to end. Slower, rate-limited, and
+internet-dependent, but reachable from any network.
+
+`mivac` tries local first and falls back to cloud on its own. `status` reports
+which one it used. Force either with `--local` or `--cloud`.
+
+You scan a QR code once. After that the session renews itself silently, so
+remote control keeps working without you touching it again.
 
 ## Install
 
@@ -60,8 +72,8 @@ mivac stop                   # stop
 mivac dock                   # send it home
 mivac find                   # make it beep
 
-mivac set suction strong     # or: quiet, standard, max, or a raw number
-mivac set water 2
+mivac set suction strong     # quiet | standard | strong | max
+mivac set water off          # off | low | medium | max
 
 mivac capabilities           # what YOUR model can actually do
 mivac doctor                 # diagnose an unattended setup
@@ -69,8 +81,13 @@ mivac discover               # scan the LAN for miIO devices
 mivac devices                # list linked robots
 ```
 
-Every command takes `--json` for scripting, and `--device <did>` if you own
-more than one robot.
+Level names are translated into whatever your robot calls them. An S20+ labels
+its suction `Silent / Basic / Strong / Full Speed`; `max` finds the top of
+whatever ladder your model has, even one with only three settings. The model's
+own wording and raw numbers work too.
+
+Every command takes `--json` for scripting, `--device <did>` if you own more
+than one robot, and `--local` / `--cloud` to pin the transport.
 
 ## Which robots work
 

@@ -129,3 +129,32 @@ class Store:
             keyring.delete_password(SERVICE, did)
         except keyring.errors.PasswordDeleteError:
             pass
+
+    # -- cloud session ---------------------------------------------------
+    #
+    # Kept so the robot stays reachable when you are not on its network.
+    # The passToken allows a silent re-login when the shorter-lived
+    # serviceToken expires, so you only scan a QR code once.
+
+    CLOUD_KEY = "__cloud__"
+
+    @classmethod
+    def put_cloud(cls, session: dict) -> None:
+        keyring.set_password(SERVICE, cls.CLOUD_KEY, json.dumps(session))
+
+    @classmethod
+    def cloud(cls) -> dict | None:
+        blob = keyring.get_password(SERVICE, cls.CLOUD_KEY)
+        if not blob:
+            return None
+        try:
+            return json.loads(blob)
+        except json.JSONDecodeError:
+            return None
+
+    @classmethod
+    def forget_cloud(cls) -> None:
+        try:
+            keyring.delete_password(SERVICE, cls.CLOUD_KEY)
+        except keyring.errors.PasswordDeleteError:
+            pass
