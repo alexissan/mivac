@@ -101,22 +101,39 @@ def test_prefer_cloud_skips_the_lan_entirely(monkeypatch, device):
     assert tried == ["cloud"]
 
 
-def test_neither_path_available_reports_unreachable_and_points_at_login(
-    monkeypatch, device
-):
-    """Away from home with a dead cloud session: exit 2, with the actionable fix
-    in the message."""
+def test_neither_path_available_asks_for_a_login_and_exits_3(monkeypatch, device):
+    """Away from home with a dead cloud session. The robot being off-LAN is not
+    the actionable part — the login is — so schedulers must see 3, not 2. The
+    local diagnosis still belongs in the message."""
     script(
         monkeypatch,
         local=Unreachable("did not answer on this network"),
         cloud=NotAuthenticated("cloud session expired"),
     )
 
-    with pytest.raises(Unreachable) as e:
+    with pytest.raises(NotAuthenticated) as e:
         Robot.connect(device, store=object())
 
-    assert e.value.exit_code == 2
+    assert e.value.exit_code == 3
     assert "mivac login" in str(e.value)
+    assert "not on this network" in str(e.value)
+
+
+def test_no_credentials_at_all_does_not_blame_the_network(monkeypatch, device):
+    """store.token() raises before the ping, so a missing keyring entry fails
+    the local path even with the robot sitting on the LAN. Reporting that as
+    'not on this network' sends the user chasing a problem that isn't there."""
+    script(
+        monkeypatch,
+        local=NotAuthenticated("No token in the keyring for 123. Run: mivac login"),
+        cloud=NotAuthenticated("No cloud session stored."),
+    )
+
+    with pytest.raises(NotAuthenticated) as e:
+        Robot.connect(device, store=object())
+
+    assert e.value.exit_code == 3
+    assert "not on this network" not in str(e.value)
 
 
 def test_prefer_cloud_surfaces_an_expired_session_as_exit_3(monkeypatch, device):

@@ -148,8 +148,11 @@ class Robot:
         try:
             return cls(device, model_spec, cls._cloud(device, store), "cloud")
         except NotAuthenticated:
-            if local_problem and prefer == "auto":
-                raise Unreachable(
+            if isinstance(local_problem, Unreachable) and prefer == "auto":
+                # Both roads are shut, but only one of them has a fix the user
+                # can act on, so this stays exit 3: re-authenticating is what
+                # unblocks it, not chasing the network.
+                raise NotAuthenticated(
                     f"{device.label} is not on this network, and there is no usable "
                     "cloud session to fall back on. Run `mivac login` to enable "
                     "remote control."
