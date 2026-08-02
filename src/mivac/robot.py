@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from . import discovery, spec as spec_mod, verbs
-from .errors import Ignored, Refused, Unreachable, Unsupported
+from .errors import Ignored, NotAuthenticated, Refused, Unreachable, Unsupported
 from .spec import Spec
 from .store import Device, Store
 from .verbs import State, classify
